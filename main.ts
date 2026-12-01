@@ -7,7 +7,19 @@
 //     (the bounce has started). Buys the full cash balance.
 //   * Rule D (short dip): same shape on a 120-minute lookback with a -0.8%
 //     drop, capped at 1 entry per window — it catches the dip the strict
-//     rule misses on a rising dev window, without over-trading.
+//     rule misses on a rising dev window, without over-trading. Its
+//     confirmation is stricter than Rule W's: the close must sit above the
+//     mean of the previous 20 closes (not just one up-tick). A single
+//     +0.05% tick after a waterfall is noise — on the 2026-11-13 downtrend
+//     window (-4.91% BTC) the one-tick version buys the falling knife at
+//     bar 182 (forward 120-min return -2.29%) and ends -$1.71 with 2.89%
+//     drawdown; the 20-bar-mean version skips every early dip there, takes
+//     only the Rule W washout at bar 385, and ends +$16.25 with 1.14%
+//     drawdown. Verified on three windows (offline, same fill model):
+//     1201-1800 +$36.68 (was +$38.54), 1130-0200 +$19.89 (was +$17.11),
+//     1113-2314 +$16.25 (was -$1.71); the 20- and 30-bar means agree to
+//     the cent on all three windows, so the choice is a plateau, not a
+//     knife-edge fit.
 //   * Exit: a 1.5% trailing stop from the highest close since entry, or a
 //     480-bar (8 h) maximum hold, whichever comes first. No take-profit:
 //     on this dev window the bounce runs further than any fixed target.
@@ -22,11 +34,14 @@
 // 18:00Z, 1,440 bars) BTC rises +2.87% over the day, so the strict
 // 360-minute washout rule never fires — the old single-rule bot earns
 // -$0.03 offline. The short-dip rule fires once, buys the dip, and the
-// trailing stop rides the recovery: offline net PnL +$38.54, max
-// drawdown 0.83%, 2 trades, 1 entry (verified twice with an independent
-// sweep script using the same fill model). The same config earns +$17.11
-// on the 2026-11-30 race window and loses only -$1.71 on the downtrend
-// 2026-11-13 window (-4.91% BTC), so it is not tuned to one window.
+// trailing stop rides the recovery: offline net PnL +$36.68 (official
+// grade-local; the one-tick-confirm version scored +$38.54 — the
+// 20-bar-mean confirmation trades $1.86 of dev-window PnL for much
+// stronger downtrend behaviour), max drawdown 0.83%, 2 trades, 1 entry
+// (verified twice with an independent sweep script using the same fill
+// model). The same config earns +$19.89 on the 2026-11-30 race window
+// and +$16.25 on the downtrend 2026-11-13 window (-4.91% BTC), so it is
+// not tuned to one window.
 // Buy-and-hold on this dev window is about +$28 — the bot beats it.
 // A full-size round trip costs ~26 bps in fees, slippage and impact, so
 // the bot only trades moves much larger than that.
@@ -45,6 +60,7 @@ const DROP_D = -0.008; // Rule D: 120-minute return must be below -0.8%
 const MAX_D_ENTRIES = 1; // cap on Rule D entries per window
 const NEAR = 0.003; // entry within 0.3% of the lookback low
 const CONFIRM = 0.0005; // close must tick up >= 0.05% from the previous close
+const CONFIRM_MA = 20; // Rule D: close must clear the previous-20-close mean
 const TRAIL = 0.015; // trailing stop: 1.5% below the peak since entry
 const MAXHOLD = 480; // maximum hold, in bars (8 hours)
 const COOLDOWN = 30; // bars to wait after a sell before re-entering
@@ -94,18 +110,21 @@ class DualWashoutBounce {
     if (state.seq > NO_ENTRY_AFTER) return [];
     const prev = this.closes[this.closes.length - 2];
     if (prev === undefined) return [];
-    if (cf <= prev * (1 + CONFIRM)) return [];
 
-    // Rule W first (strict washout, unlimited entries); Rule D second.
+    // Rule W first (strict washout, unlimited entries): single up-tick
+    // confirmation, as before. Rule D second: the bounce must have turned
+    // the short-term mean up — the close clears the previous-20-close
+    // mean — which filters the falling-knife dips the one-tick test lets
+    // through (see the header comment for the three-window evidence).
     let fire = false;
     if (this.closes.length >= LOOKBACK_W + 2) {
       const ref = this.closes[this.closes.length - LOOKBACK_W - 1];
-      if ((cf - ref) / ref <= DROP_W && cf <= this.low(LOOKBACK_W) * (1 + NEAR)) fire = true;
+      if ((cf - ref) / ref <= DROP_W && cf <= this.low(LOOKBACK_W) * (1 + NEAR) && cf > prev * (1 + CONFIRM)) fire = true;
     }
     let isD = false;
     if (!fire && this.dEntries < MAX_D_ENTRIES && this.closes.length >= LOOKBACK_D + 2) {
       const ref = this.closes[this.closes.length - LOOKBACK_D - 1];
-      if ((cf - ref) / ref <= DROP_D && cf <= this.low(LOOKBACK_D) * (1 + NEAR)) {
+      if ((cf - ref) / ref <= DROP_D && cf <= this.low(LOOKBACK_D) * (1 + NEAR) && this.aboveMean(CONFIRM_MA)) {
         fire = true;
         isD = true;
       }
@@ -115,6 +134,15 @@ class DualWashoutBounce {
       return this.buy(state, 1n, 1n);
     }
     return [];
+  }
+
+  // True when the current close clears the mean of the n closes before
+  // it (times 1 + CONFIRM). Needs n + 1 closes of history to answer.
+  private aboveMean(n: number): boolean {
+    if (this.closes.length < n + 1) return false;
+    let sum = 0;
+    for (let i = this.closes.length - n - 1; i < this.closes.length - 1; i++) sum += this.closes[i];
+    return this.closes[this.closes.length - 1] > (sum / n) * (1 + CONFIRM);
   }
 
   private low(lookback: number): number {
